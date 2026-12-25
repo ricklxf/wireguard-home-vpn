@@ -342,7 +342,15 @@ Register-ScheduledTask -TaskName 'WlanBootFix' -Action $action -Trigger $trigger
 
 **状态**：在网络正常时运行过；开机断网时能否自动恢复还没验证。
 
-**原因**：系统日志显示 `Dhcp` 服务开机启动失败（事件 7023，错误 0x6D9“终结点映射器中没有更多的终结点可用”），`WinHttpAutoProxySvc`、`Wcmsvc`、`WlanSvc` 依次因依赖失败没启动（事件 7001）。手动启动 WlanSvc 会把整条依赖重新拉起来。`Dhcp` 为什么会报这个错还没查清。
+**原因**：系统日志显示 `Dhcp` 服务开机启动失败（事件 7023，错误 0x6D9“终结点映射器中没有更多的终结点可用”），`WinHttpAutoProxySvc`、`Wcmsvc`、`WlanSvc` 依次因依赖失败没启动（事件 7001）。手动启动 WlanSvc 会把整条依赖重新拉起来。
+
+**根治（2026-12-25 已改，效果还待观察）**：这台电脑 `Dhcp` 的启动依赖是空的，推断它有时比 `NSI` 先启动，所以时有时无地失败（30 天 10 次）。先运行 `sc.exe qc Dhcp`，确认 `DEPENDENCIES` 是空的，再用管理员 PowerShell 补上，下次开机生效：
+
+```powershell
+New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Services\Dhcp -Name DependOnService -PropertyType MultiString -Value 'NSI','Afd' -Force
+```
+
+过一两周，系统日志里不再有 `Dhcp` 的 7023 事件才算修好。
 
 ### 公司内网专属网站访问不了（403 / 假 IP）
 

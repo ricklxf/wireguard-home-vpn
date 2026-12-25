@@ -342,7 +342,15 @@ Register-ScheduledTask -TaskName 'WlanBootFix' -Action $action -Trigger $trigger
 
 **Status**: tested only while the network was already working. Recovery from a real boot failure is not verified yet.
 
-**Cause**: the System log shows the `Dhcp` service failing at boot (event 7023, error 0x6D9, "There are no more endpoints available from the endpoint mapper"). `WinHttpAutoProxySvc`, `Wcmsvc` and `WlanSvc` then fail one after another because of the dependency (event 7001). Starting WlanSvc manually brings the whole chain back up. Why `Dhcp` hits this error is still unknown.
+**Cause**: the System log shows the `Dhcp` service failing at boot (event 7023, error 0x6D9, "There are no more endpoints available from the endpoint mapper"). `WinHttpAutoProxySvc`, `Wcmsvc` and `WlanSvc` then fail one after another because of the dependency (event 7001). Starting WlanSvc manually brings the whole chain back up.
+
+**Root fix (applied 2026-12-25, still being observed)**: on this PC the `Dhcp` service had no startup dependencies, so it presumably sometimes started before `NSI`, which would explain the intermittent failures (10 in 30 days). Run `sc.exe qc Dhcp` first and confirm `DEPENDENCIES` is empty, then add them in an elevated PowerShell. It takes effect at the next boot:
+
+```powershell
+New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Services\Dhcp -Name DependOnService -PropertyType MultiString -Value 'NSI','Afd' -Force
+```
+
+Treat it as fixed only when the System log shows no `Dhcp` 7023 events for a week or two.
 
 ### An internal-only company site is unreachable (403 / fake IP)
 
