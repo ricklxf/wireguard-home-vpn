@@ -241,7 +241,7 @@ if "!WG_IF!"=="" (
 )
 
 route delete 0.0.0.0 mask 0.0.0.0 10.13.13.1 >nul 2>&1
-route add 0.0.0.0 mask 0.0.0.0 10.13.13.1 metric 1 IF !WG_IF! -p
+route add 0.0.0.0 mask 0.0.0.0 10.13.13.1 metric 1 IF !WG_IF!
 route add <公司内网段> mask <掩码> <公司本地网关> metric 1 -p
 ```
 
@@ -249,7 +249,7 @@ route add <公司内网段> mask <掩码> <公司本地网关> metric 1 -p
 
 第一条是"默认全走隧道"，第二条起是"精确排除走本地"——Windows 路由按最长前缀匹配优先，精确网段路由永远赢过 `0.0.0.0/0`，不需要考虑添加顺序。
 
-所有路由都加 `-p`（持久化）防止睡眠/唤醒或短暂断网后被系统清掉；默认路由这条在加之前先 `route delete`（忽略报错）清一次，避免重启后接口编号变化导致旧的持久化记录卡在错误接口上、阻塞新路由写入。
+公司网段的路由加 `-p`（持久化），防止睡眠/唤醒或短暂断网后被系统清掉。**指向隧道的默认路由不加 `-p`**：加了会在重启后、隧道还没起来时留下一条走不通的默认路由；它丢了会由下面的网络事件任务重新加上。加之前先 `route delete`（忽略报错），清掉以前留下的永久记录。
 
 ### 六个关键坑
 
@@ -259,7 +259,7 @@ route add <公司内网段> mask <掩码> <公司本地网关> metric 1 -p
 
 3. **批处理多命令分隔符**：Windows `cmd.exe` 用 `&` 连接多条命令，不是 Unix 风格的 `;`（`;` 在部分场景会被当成注释符处理，导致整行被忽略）。
 
-4. **不带 `-p` 的路由会在没有重启的情况下消失**：笔记本睡眠/唤醒、WiFi 短暂断开重连都可能触发系统清理非持久化路由，症状是"机器没重启，VPN 内网访问突然又不通了"。用 `route print -4` 能看到该路由确实不见了。解决办法是给路由都加 `-p`；但如果同时用了 `IF <接口编号>` 硬编码接口，持久化记录在真正重启后可能因为接口编号变化而失效或错位，所以开机脚本里要在添加前先 `route delete` 清一次兜底。
+4. **不带 `-p` 的路由会在没有重启的情况下消失**：笔记本睡眠/唤醒、WiFi 短暂断开重连都可能触发系统清理非持久化路由，症状是"机器没重启，VPN 内网访问突然又不通了"。用 `route print -4` 能看到该路由确实不见了。解决办法是给公司网段的路由加 `-p`，默认路由则靠网络事件任务重新添加；如果同时用了 `IF <接口编号>` 硬编码接口，持久化记录在真正重启后可能因为接口编号变化而失效或错位，所以开机脚本里要在添加前先 `route delete` 清一次兜底。
 
 5. **接口"别名"和"描述"不是一回事，脚本按名字查询接口时容易查错**：`route print -4` 的 `Interface List` 里显示的是驱动描述（通常固定为 "WireGuard Tunnel"），而 `netsh interface ipv4 show interfaces` 显示的是接口**别名**，别名等于导入配置时的隧道/客户端名称（如 `work-macbook`），不是 "WireGuard Tunnel"。用 `netsh` 查询时如果按描述文本去匹配，会永远匹配不到——脚本里的等待循环会卡死不退出（计划任务查询会显示 `Status: Running` 且 `Last Result: 267009` 长期不变）。脚本里 `findstr` 要匹配的是**客户端名称**，不是 "WireGuard Tunnel"。
 
@@ -289,6 +289,58 @@ Register-ScheduledTask -TaskName "WireGuard-Routes" -Action $action -Trigger @($
 ```
 
 以 `SYSTEM` 权限触发，不弹 UAC 确认。`EventID 10000/10001`（网络已连接/已断开）在任意网卡状态变化时都会触发一次，包括 WireGuard 断开重连；脚本本身是幂等的（默认路由先删再加，其余路由带 `-p` 已存在也不报错），触发得比实际需要更频繁也无害。`IgnoreNew` 防止事件密集触发时脚本并发跑，前提是脚本自身有超时退出（见上面第 6 个坑），否则一次卡死的等待会挡住后续所有触发。
+
+### 开机后 WiFi 没网，隧道也起不来
+
+**现象**：开机后 WiFi 没有网络，WireGuard 日志反复出现 `Host not found when resolving <域名> at boot time`，约 2 分钟后隧道退出。
+
+**马上恢复**：管理员 PowerShell 运行 `Restart-Service WlanSvc -Force`（2026-12-25 实测有效）。隧道没自动起来的话，再手动激活。
+
+**自动恢复**：保存为 `C:\Scripts\wlan-boot-fix.ps1`。它 ping 不通 WLAN 网关时才重启 WLAN 服务，最多 8 次，通了再运行路由脚本：
+
+```powershell
+$log = 'C:\Scripts\wlan-boot-fix.log'
+function Log($m) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File $log -Append -Encoding utf8 }
+function Test-Wlan {
+    $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias 'WLAN' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
+    if (-not $gw) { return $false }
+    return (Test-Connection $gw -Count 2 -Quiet)
+}
+for ($i = 0; $i -le 8; $i++) {
+    for ($j = 0; $j -lt 4; $j++) {
+        if (Test-Wlan) {
+            Log "OK, restarts=$i"
+            cmd /c C:\Scripts\wg-routes.bat | Out-Null
+            exit 0
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ($i -lt 8) {
+        Log "no network, restarting WlanSvc"
+        Restart-Service WlanSvc -Force
+    }
+}
+Log 'FAILED after 8 restarts'
+exit 1
+```
+
+管理员 PowerShell 注册一次（不是管理员会报 `Access is denied`）：
+
+```powershell
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\Scripts\wlan-boot-fix.ps1'
+$triggers = (New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn)
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName 'WlanBootFix' -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force
+```
+
+**踩过的坑**：
+
+- 以前用自己的账户建过一个“开机 30 秒后重启 WlanSvc”的任务，后来开机时不再运行，也没有任何提示。任务里存着账户密码，怀疑是密码失效，未证实。所以这里改用 `SYSTEM`，不需要密码。
+- 一开始误以为是永久默认路由造成的，删掉后重启仍然没网。先分清是网卡没网还是路由不对，再动手。
+- `.bat` 里不要写中文注释：UTF-8 文件在中文 Windows 下可能读乱，并吞掉下一行命令。
+
+**状态**：在网络正常时运行过；开机断网时能否自动恢复还没验证，WLAN 服务开机异常的根因也不清楚。
 
 ### 公司内网专属网站访问不了（403 / 假 IP）
 

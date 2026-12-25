@@ -241,7 +241,7 @@ if "!WG_IF!"=="" (
 )
 
 route delete 0.0.0.0 mask 0.0.0.0 10.13.13.1 >nul 2>&1
-route add 0.0.0.0 mask 0.0.0.0 10.13.13.1 metric 1 IF !WG_IF! -p
+route add 0.0.0.0 mask 0.0.0.0 10.13.13.1 metric 1 IF !WG_IF!
 route add <company subnet> mask <netmask> <company local gateway> metric 1 -p
 ```
 
@@ -249,7 +249,7 @@ The wait loop retries at most 30 times (~60 seconds) and then exits instead of w
 
 The first line is "route everything through the tunnel by default"; subsequent lines are "precise exceptions that stay local." Windows routing uses longest-prefix-match first, so a precise subnet route always wins over `0.0.0.0/0` regardless of the order they're added in.
 
-Every route is marked `-p` (persistent) so it survives sleep/wake cycles or brief network drops without being silently cleared by the OS. The default route is deleted (errors ignored) right before being re-added, so a stale persistent entry left over from a previous boot — potentially bound to a now-invalid interface index — can't block the fresh one from being added.
+Company-subnet routes are marked `-p` (persistent) so they survive sleep/wake cycles or brief network drops. **The default route through the tunnel is not marked `-p`**: a persistent one would leave an unreachable default route in place after a reboot, before the tunnel is up. If it disappears, the network-event task below adds it back. It is deleted (errors ignored) right before being re-added, which also clears any persistent entry left from earlier versions.
 
 ### Six key gotchas
 
@@ -259,7 +259,7 @@ Every route is marked `-p` (persistent) so it survives sleep/wake cycles or brie
 
 3. **Batch command separator**: Windows `cmd.exe` chains multiple commands with `&`, not the Unix-style `;` (which can be treated as a comment marker in some contexts, silently dropping the rest of the line).
 
-4. **Routes without `-p` can vanish with no reboot involved**: laptop sleep/wake or a brief Wi-Fi drop-and-reconnect can trigger Windows to clear non-persistent routes — the symptom is "the machine never restarted, but VPN-side LAN access just stopped working." `route print -4` will confirm the route is simply gone. The fix is to mark routes `-p`; but if a route also hardcodes `IF <interface index>`, a persisted entry can become stale or misbound after an actual reboot changes that index, so the boot script should `route delete` first as a safety net before re-adding.
+4. **Routes without `-p` can vanish with no reboot involved**: laptop sleep/wake or a brief Wi-Fi drop-and-reconnect can trigger Windows to clear non-persistent routes — the symptom is "the machine never restarted, but VPN-side LAN access just stopped working." `route print -4` will confirm the route is simply gone. The fix is to mark company-subnet routes `-p` and let the network-event task re-add the default route; if a route also hardcodes `IF <interface index>`, a persisted entry can become stale or misbound after an actual reboot changes that index, so the boot script should `route delete` first as a safety net before re-adding.
 
 5. **Interface "alias" and "description" are not the same thing, and scripts that match by name easily query the wrong one**: `route print -4`'s `Interface List` shows the driver *description* (usually literally "WireGuard Tunnel"), while `netsh interface ipv4 show interfaces` shows the interface's **alias**, which equals the tunnel/client name given at import time (e.g. `work-macbook`), not "WireGuard Tunnel". If a script queries via `netsh` but matches against the description text, it will never find a match — the wait loop hangs forever (a scheduled task query will show `Status: Running` with `Last Result: 267009` stuck indefinitely). The `findstr` pattern in the script must match the **client name**, not "WireGuard Tunnel".
 
@@ -289,6 +289,58 @@ Register-ScheduledTask -TaskName "WireGuard-Routes" -Action $action -Trigger @($
 ```
 
 Runs as `SYSTEM`, no UAC prompt. `EventID 10000/10001` (network connected/disconnected) fires on any adapter state change, including a WireGuard disconnect/reconnect. The script is idempotent (delete-then-add for the default route; other routes use `-p` and just report "already exists" harmlessly), so firing more often than strictly necessary is safe. `IgnoreNew` prevents overlapping runs when events fire in bursts — but that only works because the script itself has a timeout (gotcha #6 above); otherwise one stuck wait would block every subsequent trigger.
+
+### No Wi-Fi network after boot, so the tunnel cannot start
+
+**Symptom**: Wi-Fi has no network after boot. The WireGuard log repeats `Host not found when resolving <domain> at boot time`, and the tunnel exits after about 2 minutes.
+
+**Recover right away**: run `Restart-Service WlanSvc -Force` in an elevated PowerShell (confirmed working on 2026-12-25). If the tunnel does not come up by itself, activate it manually.
+
+**Recover automatically**: save this as `C:\Scripts\wlan-boot-fix.ps1`. It restarts the WLAN service only when the WLAN gateway does not answer ping, up to 8 times, then runs the routing script:
+
+```powershell
+$log = 'C:\Scripts\wlan-boot-fix.log'
+function Log($m) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File $log -Append -Encoding utf8 }
+function Test-Wlan {
+    $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias 'WLAN' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
+    if (-not $gw) { return $false }
+    return (Test-Connection $gw -Count 2 -Quiet)
+}
+for ($i = 0; $i -le 8; $i++) {
+    for ($j = 0; $j -lt 4; $j++) {
+        if (Test-Wlan) {
+            Log "OK, restarts=$i"
+            cmd /c C:\Scripts\wg-routes.bat | Out-Null
+            exit 0
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ($i -lt 8) {
+        Log "no network, restarting WlanSvc"
+        Restart-Service WlanSvc -Force
+    }
+}
+Log 'FAILED after 8 restarts'
+exit 1
+```
+
+Register it once in an elevated PowerShell (otherwise you get `Access is denied`):
+
+```powershell
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\Scripts\wlan-boot-fix.ps1'
+$triggers = (New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn)
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName 'WlanBootFix' -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force
+```
+
+**Gotchas**:
+
+- An earlier task, registered under a personal account, restarted WlanSvc 30 seconds after boot. It later stopped running at boot, with no visible warning. The task stores the account password, so an outdated password is suspected but not confirmed. This version uses `SYSTEM`, which needs no password.
+- The persistent default route was blamed first, but Wi-Fi was still down after deleting it and rebooting. Check whether the adapter has a network before changing routes.
+- Avoid Chinese comments in `.bat` files: on Chinese Windows a UTF-8 file can be misread and the next command swallowed.
+
+**Status**: tested only while the network was already working. Recovery from a real boot failure is not verified yet, and the root cause of the WLAN service problem is unknown.
 
 ### An internal-only company site is unreachable (403 / fake IP)
 
