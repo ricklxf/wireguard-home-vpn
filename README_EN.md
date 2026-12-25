@@ -340,7 +340,9 @@ Register-ScheduledTask -TaskName 'WlanBootFix' -Action $action -Trigger $trigger
 - The persistent default route was blamed first, but Wi-Fi was still down after deleting it and rebooting. Check whether the adapter has a network before changing routes.
 - Avoid Chinese comments in `.bat` files: on Chinese Windows a UTF-8 file can be misread and the next command swallowed.
 
-**Status**: tested only while the network was already working. Recovery from a real boot failure is not verified yet, and the root cause of the WLAN service problem is unknown.
+**Status**: tested only while the network was already working. Recovery from a real boot failure is not verified yet.
+
+**Cause**: the System log shows the `Dhcp` service failing at boot (event 7023, error 0x6D9, "There are no more endpoints available from the endpoint mapper"). `WinHttpAutoProxySvc`, `Wcmsvc` and `WlanSvc` then fail one after another because of the dependency (event 7001). Starting WlanSvc manually brings the whole chain back up. Why `Dhcp` hits this error is still unknown.
 
 ### An internal-only company site is unreachable (403 / fake IP)
 
